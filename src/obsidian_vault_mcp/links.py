@@ -30,6 +30,7 @@ from urllib.parse import quote, unquote
 from . import config
 from .tools.write import _unified_diff
 from .vault import resolve_vault_read_path, write_file_atomic
+from .write_guards import WriteRejected, _collect_warnings
 
 logger = logging.getLogger(__name__)
 
@@ -316,7 +317,9 @@ def _rewrite_content(
     return content, rewrites, ambiguous
 
 
-def update_links_for_move(source: str, destination: str, *, dry_run: bool = False) -> dict:
+def update_links_for_move(
+    source: str, destination: str, *, dry_run: bool = False, contents: dict | None = None
+) -> dict:
     """Repoint every link in the vault that referred to the moved path.
 
     Returns a summary: the files changed, how many links were rewritten, any bare-basename
@@ -325,7 +328,9 @@ def update_links_for_move(source: str, destination: str, *, dry_run: bool = Fals
     problems are logged and reported in the summary.
 
     dry_run runs before the move and writes nothing: the summary names the files that
-    would change, and ``diffs`` holds a unified diff for each.
+    would change, and ``diffs`` holds a unified diff for each. Pass ``contents`` with a
+    dry run to get each rewrite's full new text too, keyed like ``diffs``: vault_move puts
+    those to the write guards before the move lands.
     """
     summary = {"files_updated": 0, "links_updated": 0, "files": [], "ambiguous": [], "failed": []}
     # Name both the way the walk names files: "a.md", never "./a.md" or "dir/".
@@ -394,9 +399,19 @@ def update_links_for_move(source: str, destination: str, *, dry_run: bool = Fals
                     })
                     continue
                 summary["diffs"][new_rel] = _unified_diff(new_rel, content, new_content)
+                if contents is not None:
+                    contents[new_rel] = new_content
             else:
                 try:
-                    write_file_atomic(rel, new_content, create_dirs=False)
+                    with _collect_warnings() as warnings:
+                        write_file_atomic(rel, new_content, create_dirs=False)
+                    if warnings:
+                        summary.setdefault("warnings", {})[new_rel] = warnings
+                except WriteRejected as e:
+                    # vault_move consulted the guards for every rewrite before the move, so
+                    # this is a file that changed since; it costs that file's rewrite only.
+                    summary["failed"].append(e.response(rel))
+                    continue
                 except Exception as e:
                     # One bad file costs one file, not the rest of the pass.
                     logger.error(f"update_links_for_move: write failed for {rel}: {e}")

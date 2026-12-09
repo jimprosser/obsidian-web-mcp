@@ -33,6 +33,7 @@ from ..audit import build_audit_record, should_audit_operation, snapshot_path, w
 from ..serialization import dumps
 from ..vault import write_file_from_path_atomic
 from ..write_events import fire_write
+from ..write_guards import WriteRejected, _collect_warnings, _with_warnings
 from .write import _validate_binary_target
 
 logger = logging.getLogger(__name__)
@@ -345,24 +346,30 @@ def _commit(
                 "path": metadata["path"],
             }, 409
 
-        is_new, size = write_file_from_path_atomic(
-            metadata["path"],
-            staged_path,
-            create_dirs=metadata["create_dirs"],
-            overwrite=metadata["overwrite"],
-        )
+        # Guards get the staged file's Path, not its bytes: an upload can run to
+        # VAULT_UPLOAD_MAX_BYTES and this path exists to avoid holding it in memory.
+        try:
+            with _collect_warnings() as warnings:
+                is_new, size = write_file_from_path_atomic(
+                    metadata["path"],
+                    staged_path,
+                    create_dirs=metadata["create_dirs"],
+                    overwrite=metadata["overwrite"],
+                )
+        except WriteRejected as e:
+            return {**e.response(metadata["path"]), "upload_id": upload_id}, 403
         metadata["completed_at"] = int(time.time())
         metadata["size"] = size
         metadata["sha256"] = sha256
         _write_json_atomic(metadata_path, metadata)
-        return {
+        return _with_warnings({
             "upload_id": upload_id,
             "path": metadata["path"],
             "created": is_new,
             "size": size,
             "media_type": media_type,
             "sha256": sha256,
-        }, 201 if is_new else 200
+        }, warnings), 201 if is_new else 200
     except FileExistsError as e:
         return {"error": str(e), "upload_id": upload_id, "path": metadata.get("path")}, 409
     except ValueError as e:
