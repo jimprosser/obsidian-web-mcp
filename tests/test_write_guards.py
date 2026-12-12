@@ -205,10 +205,14 @@ def test_guard_write_canonicalises_paths(vault_dir, seen):
     assert seen[2].source == "Protected/secret.md"
 
 
-def test_guard_write_skips_writes_the_tool_will_refuse(vault_dir, seen):
-    assert write_guards._guard_write("test-note.md", "x", overwrite=False) is False
+def test_guard_write_skips_a_delete_of_a_missing_file(vault_dir, seen):
     assert write_guards._guard_write("missing.md", operation="deleted") is True
     assert seen == []
+
+
+def test_guard_write_consults_a_create_only_write_over_an_existing_file(vault_dir, seen):
+    assert write_guards._guard_write("test-note.md", "x", overwrite=False) is False
+    assert [(i.operation, i.path) for i in seen] == [("created", "test-note.md")]
 
 
 def test_guard_write_still_validates_the_path(vault_dir, seen):

@@ -329,8 +329,8 @@ def update_links_for_move(
 
     dry_run runs before the move and writes nothing: the summary names the files that
     would change, and ``diffs`` holds a unified diff for each. Pass ``contents`` with a
-    dry run to get each rewrite's full new text too, keyed like ``diffs``: vault_move puts
-    those to the write guards before the move lands.
+    dry run to get each rewrite too, keyed like ``diffs``, as ``(current path, new text)``:
+    vault_move puts those to the write guards before the move lands.
     """
     summary = {"files_updated": 0, "links_updated": 0, "files": [], "ambiguous": [], "failed": []}
     # Name both the way the walk names files: "a.md", never "./a.md" or "dir/".
@@ -400,7 +400,7 @@ def update_links_for_move(
                     continue
                 summary["diffs"][new_rel] = _unified_diff(new_rel, content, new_content)
                 if contents is not None:
-                    contents[new_rel] = new_content
+                    contents[new_rel] = (old_rel, new_content)
             else:
                 try:
                     with _collect_warnings() as warnings:

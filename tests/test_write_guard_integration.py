@@ -477,11 +477,38 @@ def test_moving_a_protected_folder_is_refused(vault_dir, protected_note, protect
 
 # --- writes the tool refuses anyway never reach a guard ---
 
-def test_create_only_write_over_an_existing_file_skips_the_guards(vault_dir, seen):
+def test_create_only_write_over_an_existing_file_is_guarded_as_a_create(vault_dir, seen):
+    """It can only ever create, and the file may be gone by the time it is placed."""
     resp = json.loads(vault_write("test-note.md", "x", overwrite=False))
     assert "already exists" in resp["error"] and "rejected" not in resp
-    resp = json.loads(vault_write_binary("test-note.md", PNG_1X1, "image/png", overwrite=False))
-    assert seen == []
+    assert seen == [("created", "test-note.md", "x")]
+
+
+def test_create_only_write_is_refused_by_a_guard_even_over_an_existing_file(vault_dir, refuse_all):
+    before = (vault_dir / "test-note.md").read_bytes()
+    resp = json.loads(vault_write("test-note.md", "x", overwrite=False))
+    assert resp["rejected"] is True
+    assert (vault_dir / "test-note.md").read_bytes() == before
+
+
+def test_create_only_write_to_a_file_deleted_after_the_check_is_still_guarded(vault_dir, monkeypatch):
+    """The gap: the file exists when the write is checked and is gone when it is placed."""
+    from obsidian_vault_mcp import vault as vault_mod
+
+    write_guards._write_guards.clear()
+    calls = []
+    write_guards.register_write_guard(lambda i: calls.append(i.operation))
+    real_mkstemp = vault_mod.tempfile.mkstemp
+
+    def mkstemp_after_delete(*args, **kwargs):
+        (vault_dir / "test-note.md").unlink(missing_ok=True)  # another writer deletes it
+        return real_mkstemp(*args, **kwargs)
+
+    monkeypatch.setattr(vault_mod.tempfile, "mkstemp", mkstemp_after_delete)
+    resp = json.loads(vault_write("test-note.md", "x", overwrite=False))
+    write_guards._write_guards.clear()
+    assert resp.get("created") is True
+    assert calls == ["created"]
 
 
 def test_deleting_a_missing_file_skips_the_guards(vault_dir, seen):
@@ -650,18 +677,20 @@ def test_a_raced_binary_create_says_retry(vault_dir):
     assert "already exists" in create_only["error"] and (vault_dir / "r2.png").read_bytes() == b"other"
 
 
-def test_guarded_creates_work_without_hardlinks(vault_dir, seen, monkeypatch):
-    """SMB, exFAT and FUSE mounts refuse os.link; a create-only placement must still work there."""
+def test_guarded_create_without_hardlinks_fails_cleanly(vault_dir, seen, monkeypatch):
+    """An approved create is placed create-only with os.link. Where a filesystem refuses
+    links, it fails without writing anything; the stock server (no guards) is unaffected."""
     import errno as _errno
 
     def no_link(*args, **kwargs):
         raise OSError(_errno.EPERM, "Operation not permitted")
 
     monkeypatch.setattr(os, "link", no_link)
-    assert json.loads(vault_write("fresh.md", "hello"))["created"] is True
-    assert (vault_dir / "fresh.md").read_text() == "hello"
-    assert "already exists" in json.loads(vault_write("test-note.md", "x", overwrite=False))["error"]
+    assert "error" in json.loads(vault_write("fresh.md", "hello"))
+    assert not (vault_dir / "fresh.md").exists()
     assert not [p for p in vault_dir.iterdir() if p.suffix == ".tmp"]
+    write_guards._write_guards.clear()
+    assert json.loads(vault_write("fresh.md", "hello"))["created"] is True
 
 
 def test_renaming_to_md_shows_the_guard_the_content(vault_dir, seen):

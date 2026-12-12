@@ -1,12 +1,9 @@
 """Core filesystem operations for the Obsidian vault."""
 
-import ctypes
-import errno
 import fnmatch
 import os
 import shutil
 import stat
-import sys
 import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
@@ -229,87 +226,16 @@ def write_file_from_path_atomic(
     return is_new, size
 
 
-def _renameat2_noreplace():
-    """libc renameat2 with RENAME_NOREPLACE where available (Linux, glibc 2.28+), else None."""
-    if not sys.platform.startswith("linux"):
-        return None
-    try:
-        libc = ctypes.CDLL(None, use_errno=True)
-        fn = libc.renameat2
-    except (OSError, AttributeError):
-        return None
-    fn.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
-    fn.restype = ctypes.c_int
-    return fn
-
-
-_RENAMEAT2 = _renameat2_noreplace()
-_AT_FDCWD = -100
-_RENAME_NOREPLACE = 1
-
-
-def _rename_noreplace(src: str, dst: Path) -> bool:
-    """Rename src to dst only if dst does not exist, atomically. False if unsupported here.
-
-    Raises FileExistsError when dst exists. Unlike os.link, the new file never has a
-    second link, so the read paths' hardlink refusal can't catch it mid-placement.
-    """
-    if _RENAMEAT2 is None:
-        return False
-    if _RENAMEAT2(_AT_FDCWD, os.fsencode(src), _AT_FDCWD, os.fsencode(dst), _RENAME_NOREPLACE) == 0:
-        return True
-    err = ctypes.get_errno()
-    if err == errno.EEXIST:
-        raise FileExistsError(err, os.strerror(err), str(dst))
-    if err in (errno.EINVAL, errno.ENOSYS, errno.ENOTSUP, errno.EOPNOTSUPP):
-        return False  # this filesystem or kernel lacks RENAME_NOREPLACE
-    raise OSError(err, os.strerror(err), str(dst))
-
-
-def _create_noclobber(tmp_path: str, path: Path) -> None:
-    """Put tmp_path at path only if path does not exist; FileExistsError if it does.
-
-    In order of preference: renameat2(RENAME_NOREPLACE); os.link, then drop the temp
-    name; and on a filesystem without hardlinks (SMB, exFAT, some FUSE mounts), claim
-    the name with O_EXCL and replace that empty placeholder, removing the placeholder if
-    the replace fails so a failed create never leaves an empty note behind.
-    """
-    if _rename_noreplace(tmp_path, path):
-        return
-    try:
-        os.link(tmp_path, path)
-        return
-    except FileExistsError:
-        raise
-    except OSError:
-        pass  # any other refusal means no usable hardlinks here, not that path exists
-    fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-    try:
-        placeholder = os.fstat(fd)
-    finally:
-        os.close(fd)
-    try:
-        os.replace(tmp_path, path)
-    except BaseException:
-        try:
-            now = path.stat()
-            if (now.st_dev, now.st_ino) == (placeholder.st_dev, placeholder.st_ino):
-                os.unlink(path)
-        except OSError:
-            pass
-        raise
-
-
 def _place_atomic(relative_path: str, fill, create_dirs: bool, overwrite: bool, content) -> bool:
     """Consult the write guards, then fill a temp file next to the target and replace or
-    no-clobber place it.
+    no-clobber link it into place.
 
     ``content`` is what the guards are shown (see ``write_guards.WriteIntent``). A create
     they approved is placed create-only; losing that to another writer raises CreateRaced.
     """
     path = resolve_vault_path(relative_path)
     requested_overwrite = overwrite
-    overwrite = _guard_write(relative_path, content, overwrite=overwrite)
+    overwrite = _guard_write(relative_path, content, overwrite=overwrite, resolved=path)
     is_new = not path.exists()
 
     if create_dirs:
@@ -324,19 +250,26 @@ def _place_atomic(relative_path: str, fill, create_dirs: bool, overwrite: bool, 
         if overwrite:
             os.replace(tmp_path, path)
         else:
+            # Atomic create: os.link fails if the target exists (no clobber, no race).
             try:
-                _create_noclobber(tmp_path, path)
+                os.link(tmp_path, path)
             except FileExistsError:
                 if requested_overwrite:
                     raise CreateRaced(relative_path) from None
                 raise FileExistsError(f"File already exists: {relative_path}")
+            finally:
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
             is_new = True
-    finally:
-        # Gone already when renamed into place; left behind by os.link or a failure.
+    except BaseException:
+        # Clean up the temp file on any failure (os.replace consumes it on success).
         try:
             os.unlink(tmp_path)
         except OSError:
             pass
+        raise
 
     return is_new
 
@@ -397,7 +330,9 @@ def move_path(
     """
     src, dst = check_move(source, destination, create_dirs)
     if _has_write_guards():  # spares the source read when nothing is guarding
-        _guard_write(destination, moved_content(source, destination), operation="moved", source=source)
+        _guard_write(
+            destination, moved_content(source, destination), operation="moved", source=source, resolved=dst
+        )
 
     if create_dirs:
         dst.parent.mkdir(parents=True, exist_ok=True)
@@ -419,7 +354,7 @@ def delete_path(relative_path: str) -> bool:
     if path.is_dir() and any(path.iterdir()):
         raise ValueError(f"Refusing to delete non-empty directory: {relative_path}")
 
-    _guard_write(relative_path, operation="deleted")
+    _guard_write(relative_path, operation="deleted", resolved=path)
 
     trash_dir = config.VAULT_PATH.resolve() / ".trash"
     trash_dir.mkdir(exist_ok=True)

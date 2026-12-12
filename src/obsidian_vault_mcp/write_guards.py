@@ -68,15 +68,19 @@ class WriteIntent:
                as a ``Path`` (outside the vault), so a large upload is not loaded into
                memory; ``None`` for a delete, a directory move and any other move. Never
                text a content extractor produced for a binary.
-    source:    for "moved", the canonical source path; otherwise ``None``.
+    source:    where the before-state is when it isn't at ``path``: for "moved", the
+               canonical source path; for an "updated" link rewrite of a file that moves
+               with the move, consulted before the move lands, the file's canonical
+               current path (``path`` is where it will be). Otherwise ``None``.
 
-    When a guard runs, nothing has changed on disk: the file at ``path`` still holds its
-    old content for an "updated", and is absent for a "created". A guard that compares
-    before and after (refusing a write that makes a note worse, say) reads the old state
-    from ``path``. For "moved", the file is still at ``source``. One exception: a move
-    consults the guards for each link rewrite before the move lands, and a rewrite of a
-    file that moves with it names the path it will have afterwards, so its current text is
-    at the matching path under ``source``.
+    When a guard runs, nothing has changed on disk. The before-state is always at
+    ``intent.source or intent.path``: the old content for an "updated", the file still in
+    place for a "moved", and nothing for a "created". A guard that compares before and
+    after (refusing a write that makes a note worse, say) reads it from there and needs
+    no state of its own.
+
+    It is a snapshot: another writer can change the file between the guard's read and
+    the write landing, so a before/after rule decides on the state it saw.
 
     Canonical means symlinks resolved, nothing more: on a case-insensitive filesystem
     compare casefolded, or ``templates/x.md`` and ``Templates/x.md`` are the same file.
@@ -251,22 +255,26 @@ def _intent(
     operation: str | None = None,
     source: str | None = None,
     overwrite: bool = True,
+    resolved: Path | None = None,
 ) -> WriteIntent | None:
     """The intent for a write to ``path``, or None when the write will be refused anyway.
 
-    Paths are made canonical. ``operation`` defaults to ``updated`` or ``created`` by
-    whether the file exists now. Not put to the guards: a create-only write
-    (``overwrite=False``) over an existing file, or a delete of a missing one.
+    Paths are made canonical; pass ``resolved`` when the caller already resolved ``path``.
+    ``operation`` defaults to ``updated`` or ``created`` by whether the file exists now.
+    A create-only write (``overwrite=False``) is always a "created", even over a file that
+    exists: it can only ever create, and that file may be gone by the time it is placed.
+    Not put to the guards: a delete of a missing file.
     """
     from .vault import resolve_vault_path  # vault imports this module
 
-    resolved = resolve_vault_path(path)
-    if operation is None or operation == "deleted" or not overwrite:
-        exists = resolved.exists()
-        if (exists and not overwrite) or (operation == "deleted" and not exists):
-            return None
-        if operation is None:
-            operation = "updated" if exists else "created"
+    if resolved is None:
+        resolved = resolve_vault_path(path)
+    if not overwrite:
+        operation = operation or "created"
+    elif operation is None:
+        operation = "updated" if resolved.exists() else "created"
+    elif operation == "deleted" and not resolved.exists():
+        return None
     canonical_source = _canonical(resolve_vault_path(source)) if source is not None else None
     return WriteIntent(operation, _canonical(resolved), content, canonical_source)
 
@@ -278,6 +286,7 @@ def _guard_write(
     operation: str | None = None,
     source: str | None = None,
     overwrite: bool = True,
+    resolved: Path | None = None,
 ) -> bool:
     """Consult the guards for a write to ``path``; return how the file may be placed.
 
@@ -290,7 +299,7 @@ def _guard_write(
     """
     if not _write_guards:
         return overwrite
-    intent = _intent(path, content, operation=operation, source=source, overwrite=overwrite)
+    intent = _intent(path, content, operation=operation, source=source, overwrite=overwrite, resolved=resolved)
     if intent is None:
         return overwrite
     approved = _approved.get()

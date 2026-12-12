@@ -584,16 +584,18 @@ Two things worth knowing:
     a canonical path; after an approved `"created"` it should place the file create-only.
   - *What it sees.* `intent` is a frozen `WriteIntent` with `operation`
     (`"created"`/`"updated"`/`"moved"`/`"deleted"`), `path` (canonical: symlinks resolved;
-    on a case-insensitive filesystem compare casefolded), `content` and `source` (a move's
-    canonical source). `content` is the full resulting text, or the bytes of a binary write,
+    on a case-insensitive filesystem compare casefolded), `content` and `source` (where the
+    before-state is when it isn't at `path`: a move's canonical source, or, for a link
+    rewrite of a file that moves with the move, the file's current path). `content` is the full resulting text, or the bytes of a binary write,
     or a signed upload's staged file as a `Path`; for a move landing or leaving a `.md`, the
     source's text, or the source file's `Path` when it doesn't read as a note (a binary
     renamed to `.md`, say); `None` for a directory move, any other move and a delete. It is never text a content extractor produced.
-  - *The state on disk.* When a guard runs nothing has changed: the file at `path` still
-    holds its old content for `"updated"` and is absent for `"created"`; a moved file is
-    still at `source`. A guard can read the old note to tell a write that breaks it from one
-    that repairs it. One exception: before a move, a rewrite of a file that moves with it
-    names its post-move path, and its current text is under `source`.
+  - *The state on disk.* When a guard runs nothing has changed, and the before-state is
+    at `intent.source or intent.path`: the old content for `"updated"`, the file still in
+    place for `"moved"`, nothing for `"created"`. A guard can read the old note there to
+    tell a write that breaks it from one that repairs it, without keeping state of its own.
+    It is a snapshot: another writer can change the file after the guard reads it and
+    before the write lands, so a before/after rule decides on what it saw.
   - *Answering.* Return `None` to approve, a list of strings to approve with `warnings` in the
     tool's response, or raise `WriteRejected(payload)` to refuse: the tool returns its error
     shape with `"rejected": true` and the payload, writes nothing and fires no event. A guard

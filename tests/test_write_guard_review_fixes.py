@@ -1,28 +1,20 @@
 """Regressions for the review of the write-layer guard placement.
 
-1. A no-clobber create never leaves an empty placeholder, and falls back on any link
-   refusal, not a fixed list of errnos.
-2. Where renameat2 is available, a create never gives the new note a second link.
-3. A move landing a .md whose source isn't readable text shows the guards a Path, not None.
-4. A move whose link preview errored is refused when guards are registered.
-5. A dry run keys rewrite warnings by the walk's path, as ``diffs`` is keyed. Not
+1. A move landing a .md whose source isn't readable text shows the guards a Path, not None.
+2. A move whose link preview errored is refused when guards are registered.
+3. A dry run keys rewrite warnings by the walk's path, as ``diffs`` is keyed. Not
    reachable today (the walk doesn't follow symlinked folders); pinned so it stays so.
-6. A guard's prebuilt WriteRejected doesn't collect warnings across writes.
-7. parse_frontmatter reads CR and CRLF line endings as the index does.
+4. A guard's prebuilt WriteRejected doesn't collect warnings across writes.
+5. parse_frontmatter reads CR and CRLF line endings as the index does.
 """
 
-import errno
 import json
-import os
-import sys
-from pathlib import Path
 
 import pytest
 
-from obsidian_vault_mcp import links, vault, write_events, write_guards
+from obsidian_vault_mcp import config, links, write_events, write_guards
 from obsidian_vault_mcp.frontmatter_index import parse_frontmatter
 from obsidian_vault_mcp.tools.manage import vault_move
-from obsidian_vault_mcp.vault import write_file_atomic
 from obsidian_vault_mcp.write_guards import WriteRejected, register_write_guard, run_write_guards, WriteIntent
 
 
@@ -39,68 +31,7 @@ def _approve(intent):
     return None
 
 
-@pytest.fixture
-def no_renameat2(monkeypatch):
-    monkeypatch.setattr(vault, "_RENAMEAT2", None, raising=False)
-
-
-def _refuse_link(err):
-    def link(src, dst):
-        raise OSError(err, os.strerror(err))
-    return link
-
-
-# --- 1. fallback create ---
-
-
-@pytest.mark.parametrize("err", [errno.EINVAL, errno.EACCES, errno.EIO, errno.ENOTSUP])
-def test_create_falls_back_on_any_link_refusal(vault_dir, monkeypatch, no_renameat2, err):
-    register_write_guard(_approve)
-    monkeypatch.setattr(vault.os, "link", _refuse_link(err))
-    write_file_atomic("new.md", "hello\n")
-    assert (vault_dir / "new.md").read_text() == "hello\n"
-    assert not list(vault_dir.glob("*.tmp"))
-
-
-def test_failed_fallback_leaves_no_empty_note(vault_dir, monkeypatch, no_renameat2):
-    register_write_guard(_approve)
-    monkeypatch.setattr(vault.os, "link", _refuse_link(errno.ENOTSUP))
-
-    def replace(src, dst):
-        raise OSError(errno.EIO, "boom")
-
-    monkeypatch.setattr(vault.os, "replace", replace)
-    with pytest.raises(OSError):
-        write_file_atomic("new.md", "hello\n")
-    assert not (vault_dir / "new.md").exists()
-    assert not list(vault_dir.glob("*.tmp"))
-
-
-def test_fallback_create_still_refuses_an_existing_file(vault_dir, monkeypatch, no_renameat2):
-    monkeypatch.setattr(vault.os, "link", _refuse_link(errno.ENOTSUP))
-    with pytest.raises(FileExistsError):
-        write_file_atomic("test-note.md", "clobber\n", overwrite=False)
-    assert "clobber" not in (vault_dir / "test-note.md").read_text()
-
-
-# --- 2. no second link ---
-
-
-@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="renameat2 is Linux-only")
-def test_create_never_hardlinks_the_new_note(vault_dir, monkeypatch):
-    register_write_guard(_approve)
-
-    def link(src, dst):
-        raise AssertionError("os.link used though renameat2 is available")
-
-    monkeypatch.setattr(vault.os, "link", link)
-    write_file_atomic("new.md", "hello\n")
-    assert (vault_dir / "new.md").stat().st_nlink == 1
-    with pytest.raises(FileExistsError):
-        write_file_atomic("new.md", "again\n", overwrite=False)
-
-
-# --- 3. unreadable moved note ---
+# --- 1. unreadable moved note ---
 
 
 def test_binary_renamed_to_md_shows_guards_a_path(vault_dir):
@@ -119,7 +50,7 @@ def test_directory_move_still_shows_none(vault_dir):
     assert seen[0] is None
 
 
-# --- 4. preview error ---
+# --- 2. preview error ---
 
 
 def test_move_refused_when_link_preview_errors(vault_dir, monkeypatch):
@@ -136,7 +67,7 @@ def test_move_refused_when_link_preview_errors(vault_dir, monkeypatch):
     assert (vault_dir / "test-note.md").exists()
 
 
-# --- 5. warnings keyed by walk path ---
+# --- 3. warnings keyed by walk path ---
 
 
 def test_dry_run_warnings_keyed_like_diffs(vault_dir):
@@ -151,7 +82,7 @@ def test_dry_run_warnings_keyed_like_diffs(vault_dir):
     assert preview["warnings"]
 
 
-# --- 6. prebuilt refusal ---
+# --- 4. prebuilt refusal ---
 
 
 def test_prebuilt_refusal_does_not_accumulate_warnings(vault_dir):
@@ -171,10 +102,51 @@ def test_prebuilt_refusal_does_not_accumulate_warnings(vault_dir):
     assert READ_ONLY.warnings == []
 
 
-# --- 7. line endings ---
+# --- 5. line endings ---
 
 
 @pytest.mark.parametrize("eol", ["\r", "\r\n", "\n"])
 def test_parse_frontmatter_line_endings(eol):
     text = eol.join(["---", "status: active", "---", "", "body", ""])
     assert parse_frontmatter(text) == {"status": "active"}
+
+
+# --- 6. before-state of a rewrite that moves with the move ---
+
+
+def _not_worse(intent):
+    """Stateless: a write may not make readable frontmatter unreadable."""
+    if not isinstance(intent.content, str):
+        return None
+    before = config.VAULT_PATH / (intent.source or intent.path)
+    was_ok = not before.is_file() or parse_frontmatter(before.read_text(encoding="utf-8")) is not None
+    if was_ok and parse_frontmatter(intent.content) is None:
+        raise WriteRejected("frontmatter would become unreadable")
+    return None
+
+
+def test_folder_move_with_a_broken_note_linking_into_the_folder(vault_dir):
+    proj = vault_dir / "proj"
+    proj.mkdir()
+    (proj / "target.md").write_text("target\n")
+    (proj / "bad.md").write_text("---\nkey: [unclosed\n---\nsee [[proj/target]]\n")
+    seen = []
+    register_write_guard(lambda i: seen.append(i) or None)
+    register_write_guard(_not_worse)
+
+    result = json.loads(vault_move("proj", "archive/proj"))
+
+    assert result["moved"] is True, result
+    assert "[[archive/proj/target]]" in (vault_dir / "archive/proj/bad.md").read_text()
+    rewrite = next(i for i in seen if i.operation == "updated")
+    assert (rewrite.path, rewrite.source) == ("archive/proj/bad.md", "proj/bad.md")
+    assert len([i for i in seen if i.operation == "updated"]) == 1  # not consulted again after the move
+
+
+def test_a_rewrite_that_stays_put_has_no_source(vault_dir):
+    (vault_dir / "linker.md").write_text("see [[test-note]]\n")
+    seen = []
+    register_write_guard(lambda i: seen.append(i) or None)
+    json.loads(vault_move("test-note.md", "renamed.md"))
+    rewrite = next(i for i in seen if i.operation == "updated")
+    assert (rewrite.path, rewrite.source) == ("linker.md", None)

@@ -1,6 +1,7 @@
 """Management tools for the Obsidian vault MCP server."""
 
 import logging
+from dataclasses import replace
 
 from ..links import update_links_for_move
 from ..serialization import dumps
@@ -49,9 +50,11 @@ def vault_list(
 def _consult_move(source: str, destination: str, rewrites: dict) -> tuple[WriteIntent, dict, dict]:
     """Put a move, and every link rewrite it will make, to the write guards before it lands.
 
-    ``rewrites`` maps each file a rewrite will change, by its post-move path, to its new
-    text (from a dry run of update_links_for_move). A refused rewrite refuses the whole
-    move: half a rename, with links left pointing at the old path, is worse than none.
+    ``rewrites`` maps each file a rewrite will change, by its post-move path, to its
+    current path and new text (from a dry run of update_links_for_move). A refused rewrite
+    refuses the whole move: half a rename, with links left pointing at the old path, is
+    worse than none. A file that moves with the move is put to the guards with ``source``
+    at its current path, where its before-state is.
 
     Returns the move's intent; every approved intent with its warnings, for
     ``_preapproved``; and each rewrite's warnings keyed like ``rewrites`` (the walk's
@@ -62,10 +65,12 @@ def _consult_move(source: str, destination: str, rewrites: dict) -> tuple[WriteI
     approved = {move: run_write_guards(move)}
     by_rel = {}
     refused = []
-    for rel, text in rewrites.items():
-        intent = _intent(rel, text, operation="updated")
+    for rel, (current, text) in rewrites.items():
+        intent = _intent(rel, text, operation="updated", source=current if current != rel else None)
         try:
-            approved[intent] = by_rel[rel] = run_write_guards(intent)
+            # Keyed without source: once the move has landed, the rewrite is an ordinary
+            # update of the file at its new path, and that is the intent its write makes.
+            approved[replace(intent, source=None)] = by_rel[rel] = run_write_guards(intent)
         except WriteRejected as e:
             refused.append(e.response(rel))
     if refused:
