@@ -13,6 +13,7 @@ import string
 
 from ..serialization import dumps
 from ..vault import read_file, resolve_vault_path, write_file_atomic
+from ..write_guards import WriteRejected, _collect_warnings, _with_warnings
 
 logger = logging.getLogger(__name__)
 
@@ -89,6 +90,20 @@ def vault_canvas_read(path: str) -> str:
         return dumps({"error": str(e), "path": path})
 
 
+def _save_canvas(path: str, canvas: dict, key: str, item: dict) -> str:
+    """Write the canvas through the guards and report the added node or edge."""
+    with _collect_warnings() as warnings:
+        is_new, size = write_file_atomic(path, _canvas_body(canvas), create_dirs=True)
+    return dumps(_with_warnings({
+        "path": path,
+        "created": is_new,
+        "size": size,
+        key: item,
+        "nodes": canvas["nodes"],
+        "edges": canvas["edges"],
+    }, warnings))
+
+
 def vault_canvas_add_node(path: str, node: dict) -> str:
     """Append a node to a ``.canvas`` file, creating the file when it is missing."""
     try:
@@ -102,15 +117,9 @@ def vault_canvas_add_node(path: str, node: dict) -> str:
             return dumps({"error": f"Node id already exists: {node_id}", "path": path})
 
         canvas["nodes"].append(node)
-        is_new, size = write_file_atomic(path, _canvas_body(canvas), create_dirs=True)
-        return dumps({
-            "path": path,
-            "created": is_new,
-            "size": size,
-            "node": node,
-            "nodes": canvas["nodes"],
-            "edges": canvas["edges"],
-        })
+        return _save_canvas(path, canvas, "node", node)
+    except WriteRejected as e:
+        return dumps(e.response(path))
     except ValueError as e:
         return dumps({"error": str(e), "path": path})
     except Exception as e:
@@ -138,15 +147,9 @@ def vault_canvas_add_edge(path: str, edge: dict) -> str:
             return dumps({"error": f"Edge id already exists: {edge_id}", "path": path})
 
         canvas["edges"].append(edge)
-        is_new, size = write_file_atomic(path, _canvas_body(canvas), create_dirs=True)
-        return dumps({
-            "path": path,
-            "created": is_new,
-            "size": size,
-            "edge": edge,
-            "nodes": canvas["nodes"],
-            "edges": canvas["edges"],
-        })
+        return _save_canvas(path, canvas, "edge", edge)
+    except WriteRejected as e:
+        return dumps(e.response(path))
     except ValueError as e:
         return dumps({"error": str(e), "path": path})
     except Exception as e:

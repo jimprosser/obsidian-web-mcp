@@ -15,6 +15,7 @@ from ..models import normalize_edit_aliases
 from ..serialization import dumps
 from ..vault import resolve_vault_path, read_file, write_bytes_atomic, write_file_atomic
 from ..write_events import fire_write
+from ..write_guards import WriteRejected, _collect_warnings, _guard_write, _with_warnings
 
 logger = logging.getLogger(__name__)
 
@@ -70,16 +71,20 @@ def vault_write(
                 })
 
         try:
-            is_new, size = write_file_atomic(path, content, create_dirs=create_dirs, overwrite=overwrite)
-        except FileExistsError:
+            with _collect_warnings() as warnings:
+                is_new, size = write_file_atomic(path, content, create_dirs=create_dirs, overwrite=overwrite)
+        except FileExistsError as e:
+            # With overwrite on, only a create the guards approved and another writer won.
             return dumps({
-                "error": f"File already exists: {path}. Set overwrite=true to replace it.",
+                "error": str(e) if overwrite else f"File already exists: {path}. Set overwrite=true to replace it.",
                 "path": path,
                 "created": False,
             })
 
         fire_write("created" if is_new else "updated", [path])
-        return dumps({"path": path, "created": is_new, "size": size})
+        return dumps(_with_warnings({"path": path, "created": is_new, "size": size}, warnings))
+    except WriteRejected as e:
+        return dumps({**e.response(path), "created": False})
     except ValueError as e:
         return dumps({"error": str(e), "path": path})
     except Exception as e:
@@ -165,10 +170,17 @@ def vault_write_binary(
                 "media_type": media_type,
             })
 
-        is_new, size = write_bytes_atomic(path, decoded, create_dirs=create_dirs, overwrite=overwrite)
+        try:
+            with _collect_warnings() as warnings:
+                is_new, size = write_bytes_atomic(path, decoded, create_dirs=create_dirs, overwrite=overwrite)
+        except FileExistsError as e:
+            error = str(e) if overwrite else f"File already exists: {path}. Set overwrite=true to replace it."
+            return dumps({"error": error, "path": path, "media_type": media_type})
 
         fire_write("created" if is_new else "updated", [path])
-        return dumps({"path": path, "created": is_new, "size": size, "media_type": media_type})
+        return dumps(_with_warnings({"path": path, "created": is_new, "size": size, "media_type": media_type}, warnings))
+    except WriteRejected as e:
+        return dumps({**e.response(path), "media_type": media_type})
     except ValueError as e:
         return dumps({"error": str(e), "path": path, "media_type": media_type})
     except Exception as e:
@@ -280,6 +292,9 @@ def _find_near_miss(content: str, old_text: str) -> dict | None:
 def _dry_run_report(path: str, original_content: str, normalized_edits: list[dict]) -> str:
     """Preview edits without writing, simulating the sequential apply.
 
+    An applicable preview that changes the file is put to the write guards, so the dry
+    run reports a refusal, or warnings, the same way the apply would.
+
     Each old_text is counted against the running document the preceding edits
     would have produced (not the original), so the preview predicts the
     in-order apply exactly: a chained set whose first edit's new_text feeds or
@@ -358,6 +373,13 @@ def _dry_run_report(path: str, original_content: str, normalized_edits: list[dic
     }
     if size_error:
         report["error"] = size_error
+    elif all_unique and preview != original_content:
+        try:
+            with _collect_warnings() as warnings:
+                _guard_write(path, preview, operation="updated")
+        except WriteRejected as e:
+            return dumps({**report, **e.response(path)})
+        _with_warnings(report, warnings)
     return dumps(report)
 
 
@@ -438,8 +460,10 @@ def vault_edit(path: str, edits: list[dict], dry_run: bool = False, include_diff
         size = len(content.encode("utf-8"))
 
         changed = content != original_content
+        with _collect_warnings() as warnings:
+            if changed:
+                write_file_atomic(path, content, create_dirs=False)
         if changed:
-            write_file_atomic(path, content, create_dirs=False)
             fire_write("updated", [path])
 
         result = {"path": path, "changed": changed, "dry_run": False}
@@ -448,7 +472,16 @@ def vault_edit(path: str, edits: list[dict], dry_run: bool = False, include_diff
         result["edits_applied"] = len(edits)
         result["replacements"] = replacements
         result["size"] = size
-        return dumps(result)
+        return dumps(_with_warnings(result, warnings))
+    except WriteRejected as e:
+        return dumps({
+            **e.response(path),
+            "changed": False,
+            "dry_run": False,
+            "diff": "",
+            "edits_applied": 0,
+            "size": 0,
+        })
     except ValueError as e:
         return dumps({
             "error": str(e),
@@ -507,18 +540,30 @@ def vault_append(
             new_content = existing_content
 
         changed = new_content != existing_content
+        with _collect_warnings() as warnings:
+            if changed:
+                # A create the guards approved that another writer won raises CreateRaced,
+                # reported like any other failure below.
+                _, size = write_file_atomic(path, new_content, create_dirs=create_dirs)
         if changed:
-            _, size = write_file_atomic(path, new_content, create_dirs=create_dirs)
             fire_write("created" if created else "updated", [path])
         else:
             size = len(existing_content.encode("utf-8"))
 
-        return dumps({
+        return dumps(_with_warnings({
             "path": path,
             "changed": changed,
             "created": created,
             "appended": not created and changed,
             "size": size,
+        }, warnings))
+    except WriteRejected as e:
+        return dumps({
+            **e.response(path),
+            "changed": False,
+            "created": False,
+            "appended": False,
+            "size": 0,
         })
     except ValueError as e:
         return dumps({
@@ -557,9 +602,12 @@ def vault_batch_frontmatter_update(updates: list[dict]) -> str:
                 post.metadata[key] = value
 
             new_content = frontmatter.dumps(post)
-            write_file_atomic(file_path, new_content, create_dirs=False)
+            with _collect_warnings() as warnings:
+                write_file_atomic(file_path, new_content, create_dirs=False)
 
-            results.append({"path": file_path, "updated": True})
+            results.append(_with_warnings({"path": file_path, "updated": True}, warnings))
+        except WriteRejected as e:
+            results.append({**e.response(file_path), "updated": False})
         except FileNotFoundError:
             results.append({"path": file_path, "updated": False, "error": "File not found"})
         except ValueError as e:

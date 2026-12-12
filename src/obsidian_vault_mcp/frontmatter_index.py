@@ -15,6 +15,25 @@ from .vault import resolve_vault_read_path
 logger = logging.getLogger(__name__)
 
 
+def parse_frontmatter(text: str) -> dict | None:
+    """Parse a note's frontmatter exactly as the index does; None where the index drops it.
+
+    Returns the metadata the index (and so vault_search_frontmatter) would hold for a
+    note with this text: ``{}`` for a note without frontmatter, None for one whose
+    frontmatter does not parse, which the index leaves out. A write guard checking a
+    schema calls this on ``WriteIntent.content``: the write tools round-trip frontmatter
+    with ruamel.yaml, a different parser, so checking with that could approve a note the
+    index then drops. The index reads files as UTF-8 text, as here; values come back as
+    python-frontmatter (PyYAML) types, e.g. a bare date is a ``datetime.date``.
+    """
+    # The index reads with universal newlines; a guard's text arrives as written.
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    try:
+        return dict(frontmatter.loads(text).metadata)
+    except Exception:
+        return None
+
+
 class FrontmatterIndex:
     """Thread-safe in-memory index of YAML frontmatter for fast queries."""
 
@@ -145,11 +164,14 @@ class FrontmatterIndex:
             # RuntimeError: a symlink loop, on Python 3.12 (3.13 raises OSError).
             return None
         try:
-            post = frontmatter.load(str(path))
-            return dict(post.metadata)
-        except Exception:
-            logger.warning("Failed to parse frontmatter: %s", path)
+            text = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            logger.warning("Failed to read for frontmatter: %s", path)
             return None
+        metadata = parse_frontmatter(text)
+        if metadata is None:
+            logger.warning("Failed to parse frontmatter: %s", path)
+        return metadata
 
     def _schedule_debounce(self, abs_path: str) -> None:
         """Add a path to the pending set and reset the debounce timer."""
