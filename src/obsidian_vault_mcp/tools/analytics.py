@@ -157,7 +157,10 @@ def _extract_tags(frontmatter_data: dict) -> list[str]:
 
 
 def _split_wikilink_target(target: str) -> str:
-    clean = target.split("|", 1)[0].split("#", 1)[0].strip()
+    # Markdown tables require the alias pipe to be escaped (`[[Note\|alias]]`).
+    # Unescape that separator before splitting so the leftover backslash is not
+    # rewritten as a path slash (`Note/` → repairable_path_mismatch).
+    clean = target.replace("\\|", "|").split("|", 1)[0].split("#", 1)[0].strip()
     return clean.replace("\\", "/")
 
 
