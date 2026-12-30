@@ -10,6 +10,7 @@ from pathlib import Path
 
 from . import config
 from .content_extractors import apply_content_extractors
+from .write_guards import CreateRaced, _guard_write, _has_write_guards
 
 
 def _publish_mode(target: Path, tmp_fd: int) -> None:
@@ -161,6 +162,9 @@ def write_file_atomic(
     directory then puts it in place, so readers never see a partial write.
     With overwrite=False an existing file is never replaced, not even by a
     concurrent writer: see _place_atomic.
+
+    Consults the write guards first (``write_guards``); a refusal raises WriteRejected
+    and nothing is written.
     """
     suffix = Path(relative_path).suffix.lower()
     if suffix in binary_extensions():
@@ -176,7 +180,7 @@ def write_file_atomic(
         raise ValueError(
             f"Content size {len(encoded)} bytes exceeds limit of {config.MAX_CONTENT_SIZE} bytes"
         )
-    is_new = _place_atomic(relative_path, lambda f: f.write(encoded), create_dirs, overwrite)
+    is_new = _place_atomic(relative_path, lambda f: f.write(encoded), create_dirs, overwrite, content)
     return is_new, len(encoded)
 
 
@@ -197,7 +201,7 @@ def write_bytes_atomic(
         raise ValueError(
             f"Content size {len(content)} bytes exceeds limit of {config.MAX_BINARY_SIZE} bytes"
         )
-    is_new = _place_atomic(relative_path, lambda f: f.write(content), create_dirs, overwrite)
+    is_new = _place_atomic(relative_path, lambda f: f.write(content), create_dirs, overwrite, content)
     return is_new, len(content)
 
 
@@ -209,7 +213,8 @@ def write_file_from_path_atomic(
     Same placement guarantees as write_bytes_atomic, without holding the content in
     memory. The source may sit on another filesystem, so it is copied into a temp file
     next to the target rather than renamed. The size limit is the caller's: the upload
-    route enforces its own cap while streaming.
+    route enforces its own cap while streaming. The write guards get the source's Path,
+    not its bytes.
     """
     size = source.stat().st_size
 
@@ -217,13 +222,20 @@ def write_file_from_path_atomic(
         with open(source, "rb") as src:
             shutil.copyfileobj(src, f, 1024 * 1024)
 
-    is_new = _place_atomic(relative_path, fill, create_dirs, overwrite)
+    is_new = _place_atomic(relative_path, fill, create_dirs, overwrite, source)
     return is_new, size
 
 
-def _place_atomic(relative_path: str, fill, create_dirs: bool, overwrite: bool) -> bool:
-    """Fill a temp file next to the target, then replace or no-clobber link it into place."""
+def _place_atomic(relative_path: str, fill, create_dirs: bool, overwrite: bool, content) -> bool:
+    """Consult the write guards, then fill a temp file next to the target and replace or
+    no-clobber link it into place.
+
+    ``content`` is what the guards are shown (see ``write_guards.WriteIntent``). A create
+    they approved is placed create-only; losing that to another writer raises CreateRaced.
+    """
     path = resolve_vault_path(relative_path)
+    requested_overwrite = overwrite
+    overwrite = _guard_write(relative_path, content, overwrite=overwrite, resolved=path)
     is_new = not path.exists()
 
     if create_dirs:
@@ -242,6 +254,8 @@ def _place_atomic(relative_path: str, fill, create_dirs: bool, overwrite: bool) 
             try:
                 os.link(tmp_path, path)
             except FileExistsError:
+                if requested_overwrite:
+                    raise CreateRaced(relative_path) from None
                 raise FileExistsError(f"File already exists: {relative_path}")
             finally:
                 try:
@@ -285,15 +299,40 @@ def check_move(source: str, destination: str, create_dirs: bool = True) -> tuple
     return src, dst
 
 
+def moved_content(source: str, destination: str) -> str | Path | None:
+    """What a move carries, for the write guards, when either end is a .md file; else None.
+
+    Judged by both ends: renaming notes.txt to notes.md lands a note as surely as a write
+    does. The source's text when it reads as a note; otherwise, for a file (a binary, bad
+    UTF-8, a hardlink the read path refuses), its absolute ``Path``, so a guard can't
+    mistake an unreadable note for a directory move and wave it through. Read without
+    content extractors, so a binary's extracted text never stands in.
+    """
+    if not (source.lower().endswith(".md") or destination.lower().endswith(".md")):
+        return None
+    src = resolve_vault_path(source)
+    if not src.is_file():
+        return None
+    try:
+        content, _ = read_file(source)
+        return content
+    except (OSError, ValueError, UnicodeDecodeError):
+        return src
+
+
 def move_path(
     source: str, destination: str, create_dirs: bool = True
 ) -> bool:
     """Move a file or directory from source to destination.
 
     Both paths are relative to the vault root. Raises if the destination
-    already exists.
+    already exists. Consults the write guards after validating the move.
     """
     src, dst = check_move(source, destination, create_dirs)
+    if _has_write_guards():  # spares the source read when nothing is guarding
+        _guard_write(
+            destination, moved_content(source, destination), operation="moved", source=source, resolved=dst
+        )
 
     if create_dirs:
         dst.parent.mkdir(parents=True, exist_ok=True)
@@ -314,6 +353,8 @@ def delete_path(relative_path: str) -> bool:
 
     if path.is_dir() and any(path.iterdir()):
         raise ValueError(f"Refusing to delete non-empty directory: {relative_path}")
+
+    _guard_write(relative_path, operation="deleted", resolved=path)
 
     trash_dir = config.VAULT_PATH.resolve() / ".trash"
     trash_dir.mkdir(exist_ok=True)

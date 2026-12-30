@@ -573,6 +573,47 @@ Two things worth knowing:
   side, `fire_write(operation, paths)`, is public so an extension that writes on its own path
   can join the same stream. Use it for a provenance-aware commit, an audit log, or a webhook;
   a listener's exception is logged and swallowed.
+- **Write guards can veto a mutation before it lands.** A listener can only react; a guard
+  runs first. Use it for a frontmatter schema check, a protected-path rule, or a secrets scan.
+  `write_guards.register_write_guard(cb)` calls `cb(intent)` before anything touches disk.
+  - *Where it runs.* In the shared write layer: `vault.write_file_atomic`,
+    `write_bytes_atomic`, `write_file_from_path_atomic`, `move_path` and `delete_path`. Every
+    write through them is guarded, whoever makes it: the MCP tools, a signed-upload commit, a
+    move's link rewrites, and an extension or timer writing through those functions. Only a
+    write that bypasses them needs `run_write_guards(WriteIntent(...))` called by hand, with
+    a canonical path; after an approved `"created"` it should place the file create-only.
+  - *What it sees.* `intent` is a frozen `WriteIntent` with `operation`
+    (`"created"`/`"updated"`/`"moved"`/`"deleted"`), `path` (canonical: symlinks resolved;
+    on a case-insensitive filesystem compare casefolded), `content` and `source` (where the
+    before-state is when it isn't at `path`: a move's canonical source, or, for a link
+    rewrite of a file that moves with the move, the file's current path). `content` is the full resulting text, or the bytes of a binary write,
+    or a signed upload's staged file as a `Path`; for a move landing or leaving a `.md`, the
+    source's text, or the source file's `Path` when it doesn't read as a note (a binary
+    renamed to `.md`, say); `None` for a directory move, any other move and a delete. It is never text a content extractor produced.
+  - *The state on disk.* When a guard runs nothing has changed, and the before-state is
+    at `intent.source or intent.path`: the old content for `"updated"`, the file still in
+    place for `"moved"`, nothing for `"created"`. A guard can read the old note there to
+    tell a write that breaks it from one that repairs it, without keeping state of its own.
+    It is a snapshot: another writer can change the file after the guard reads it and
+    before the write lands, so a before/after rule decides on what it saw.
+  - *Answering.* Return `None` to approve, a list of strings to approve with `warnings` in the
+    tool's response, or raise `WriteRejected(payload)` to refuse: the tool returns its error
+    shape with `"rejected": true` and the payload, writes nothing and fires no event. A guard
+    **fails closed**: any other exception or return value refuses, and a coroutine function is
+    refused at registration. It is a veto, not a transform; core always writes the content it
+    computed.
+  - *Moves and dry runs.* A move puts itself and every link rewrite it needs to the guards
+    before it lands; if any is refused, nothing moves and the response lists the refused
+    rewrites under `links.refused`. Dry runs (`vault_move`, `vault_edit`) consult the guards
+    and report a refusal or warnings the way the real call would.
+  - *Checking frontmatter.* Parse `content` with `frontmatter_index.parse_frontmatter(text)`,
+    which parses exactly as the frontmatter index does and returns `None` where the index
+    would drop the note. The write tools round-trip frontmatter with ruamel.yaml; a guard that
+    parses with that can approve a note the index then leaves out.
+  - *What it is not.* A guard is a policy check in trusted, in-process code, not a security
+    boundary: anything that can register one can already write the vault. Keep guards free of
+    side effects, since one can be consulted for a write that never happens (a dry run, a move
+    refused over another file), and never log note content.
 - **Content extractors fill the read side.** `content_extractors.register_content_extractor(cb)`
   lets an extension supply text for a file the host can't read itself, such as OCR for a
   scanned PDF or a screenshot. `cb(relative_path, path) -> str | None` receives the path the

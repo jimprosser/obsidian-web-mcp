@@ -29,7 +29,8 @@ from starlette.responses import JSONResponse
 from starlette.testclient import TestClient
 
 from obsidian_vault_mcp import auth as auth_module
-from obsidian_vault_mcp import config, extensions, server, write_events
+from obsidian_vault_mcp import config, extensions, server, write_events, write_guards
+from obsidian_vault_mcp.write_guards import WriteRejected
 
 PNG = b"\x89PNG\r\n\x1a\n" + bytes(range(256)) * 8
 SECRET_TOKEN = "bearer-token-for-tests"
@@ -43,8 +44,10 @@ def upload_env(vault_dir, tmp_path, monkeypatch):
     audit_log = tmp_path / "audit" / "audit.jsonl"
     monkeypatch.setattr(config, "VAULT_AUDIT_LOG_PATH", str(audit_log))
     write_events._write_listeners.clear()
+    write_guards._write_guards.clear()
     yield audit_log
     write_events._write_listeners.clear()
+    write_guards._write_guards.clear()
 
 
 def request_url(**arguments) -> dict:
@@ -329,6 +332,55 @@ def test_refused_grant_is_not_audited(upload_env):
                   headers={"Content-Type": "image/png"})
 
     assert not upload_env.exists() or upload_env.read_text(encoding="utf-8") == ""
+
+
+def test_commit_consults_write_guards_with_the_staged_file(vault_dir):
+    """The guard gets the staged file's Path, readable during the call, not the bytes in memory."""
+    seen = []
+
+    def guard(intent):
+        seen.append((intent.operation, intent.path, intent.content.read_bytes()))
+        assert not intent.content.is_relative_to(vault_dir)
+
+    write_guards.register_write_guard(guard)
+    grant = request_url(path="scan.png")
+    response = client().post(local_path(grant["upload_url"]), content=PNG, headers={"Content-Type": "image/png"})
+
+    assert response.status_code == 201, response.text
+    assert seen == [("created", "scan.png", PNG)]
+    assert "warnings" not in response.json()
+
+
+def test_commit_carries_guard_warnings(vault_dir):
+    write_guards.register_write_guard(lambda i: ["large scan"])
+    grant = request_url(path="scan.png")
+    response = client().post(local_path(grant["upload_url"]), content=PNG, headers={"Content-Type": "image/png"})
+
+    assert response.status_code == 201, response.text
+    assert response.json()["warnings"] == ["large scan"]
+
+
+def test_guard_refusal_writes_nothing_fires_nothing_and_does_not_burn_the_url(vault_dir):
+    events = []
+    write_events.register_write_listener(lambda op, paths: events.append((op, paths)))
+
+    def guard(intent):
+        raise WriteRejected({"reason": "no scans"})
+
+    write_guards.register_write_guard(guard)
+    grant = request_url(path="scan.png")
+    c = client()
+    refused = c.post(local_path(grant["upload_url"]), content=PNG, headers={"Content-Type": "image/png"})
+    write_guards._write_guards.clear()  # the retry runs unguarded
+    assert not (vault_dir / "scan.png").exists()
+    assert events == []
+    retried = c.post(local_path(grant["upload_url"]), content=PNG, headers={"Content-Type": "image/png"})
+
+    assert refused.status_code == 403, refused.text
+    body = refused.json()
+    assert body["rejected"] is True and body["reason"] == "no scans" and body["path"] == "scan.png"
+    assert retried.status_code == 201, retried.text
+    assert events == [("created", ["scan.png"])]
 
 
 # --- The stale sweep only removes upload dirs ------------------------------------------------
