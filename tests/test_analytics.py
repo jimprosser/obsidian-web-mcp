@@ -153,6 +153,73 @@ def test_classifies_repairable_and_missing_wikilinks(vault_dir):
     assert missing["status"] == "missing_target"
 
 
+def test_escaped_pipe_alias_in_table_is_not_broken(vault_dir):
+    """Obsidian writes table aliases as [[Note\\|alias]]; that valid link must not be flagged.
+
+    Drives the registered tool so a disconnected wrapper cannot hide a parser bug.
+    The same alias without a table escape, [[Note|alias]], is the control.
+    """
+    folder = vault_dir / "Folder"
+    folder.mkdir()
+    (folder / "Note.md").write_text("---\nstatus: active\ntype: note\n---\nbody\n", encoding="utf-8")
+    (vault_dir / "Table.md").write_text(
+        "---\nstatus: active\ntype: note\n---\n\n"
+        "| col |\n| --- |\n| [[Note\\|alias]] |\n",
+        encoding="utf-8",
+    )
+    (vault_dir / "Plain.md").write_text(
+        "---\nstatus: active\ntype: note\n---\n\n[[Note|alias]]\n",
+        encoding="utf-8",
+    )
+
+    findings = json.loads(server.vault_analytics_findings("broken_wikilinks"))
+    assert "error" not in findings
+    assert findings["count"] == 0
+    assert findings["results"] == []
+
+
+def test_escaped_pipe_preserves_alias_heading_windows_and_broken_links(vault_dir):
+    """Escaped-pipe parsing must keep aliases, headings, Windows paths, and real breaks."""
+    folder = vault_dir / "Folder"
+    folder.mkdir()
+    (folder / "Note.md").write_text("---\nstatus: active\ntype: note\n---\nbody\n", encoding="utf-8")
+    (vault_dir / "ok-links.md").write_text(
+        "---\nstatus: active\ntype: note\n---\n\n"
+        "[[Note|alias]]\n"
+        "[[Note\\|alias]]\n"
+        "[[Note#Section]]\n"
+        "[[Note#Section|alias]]\n"
+        "[[Note#Section\\|alias]]\n"
+        "[[Folder\\Note]]\n"
+        "[[Folder\\Note|alias]]\n"
+        "[[Folder\\Note\\|alias]]\n",
+        encoding="utf-8",
+    )
+    (vault_dir / "broken-links.md").write_text(
+        "---\nstatus: active\ntype: note\n---\n\n"
+        "[[Missing Target]]\n"
+        "[[Missing Target|alias]]\n"
+        "[[Missing Target\\|alias]]\n"
+        "[[wrong/Note]]\n"
+        "[[wrong/Note\\|alias]]\n",
+        encoding="utf-8",
+    )
+
+    findings = json.loads(server.vault_analytics_findings("broken_wikilinks", max_results=20))
+    assert "error" not in findings
+
+    ok_hits = [item for item in findings["results"] if item["path"] == "ok-links.md"]
+    assert ok_hits == []
+
+    broken = {item["target"]: item["status"] for item in findings["results"] if item["path"] == "broken-links.md"}
+    assert broken["Missing Target"] == "missing_target"
+    assert broken["Missing Target|alias"] == "missing_target"
+    assert broken["Missing Target\\|alias"] == "missing_target"
+    assert broken["wrong/Note"] == "repairable_path_mismatch"
+    assert broken["wrong/Note\\|alias"] == "repairable_path_mismatch"
+    assert findings["count"] == 5
+
+
 def test_flags_ambiguous_wikilinks(vault_dir):
     """Ambiguous basename matches are surfaced explicitly with line/column."""
     (vault_dir / "team").mkdir()
