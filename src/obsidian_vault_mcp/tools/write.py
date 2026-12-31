@@ -541,6 +541,29 @@ def vault_append(
         })
 
 
+def _set_frontmatter_fields(content: str, fields: dict) -> str:
+    """Set frontmatter fields in a note's text, leaving the other keys and the body as they are.
+
+    Raises ValueError when the note opens with a ``---`` block that is not a set of
+    fields. That is usually text between two horizontal rules, and writing fields over
+    it would delete the text.
+    """
+    # Refuse what vault_read cannot parse. ruamel reads a template's `title: {{title}}` as
+    # nested mappings and would write the placeholder back as `{{title: null}: null}`.
+    frontmatter.parse(content)
+
+    metadata, body = frontmatter_io.loads(content)
+    if not isinstance(metadata, dict):
+        raise ValueError("The note starts with a '---' block that is not a set of fields; nothing was changed")
+
+    # python-frontmatter writes the new values because it also reads them back: it quotes
+    # a string such as "12:30" or "yes" that it would otherwise take for a number or a boolean.
+    new_fields = frontmatter.Post("")
+    new_fields.metadata = fields
+    metadata.update(frontmatter_io.loads(frontmatter.dumps(new_fields, sort_keys=False))[0])
+    return frontmatter_io.dumps(metadata, body)
+
+
 def vault_batch_frontmatter_update(updates: list[dict]) -> str:
     """Update frontmatter fields on multiple files without changing body content."""
     results = []
@@ -551,17 +574,16 @@ def vault_batch_frontmatter_update(updates: list[dict]) -> str:
 
         try:
             content, _ = read_file(file_path)
-            post = frontmatter.loads(content)
-
-            for key, value in fields.items():
-                post.metadata[key] = value
-
-            new_content = frontmatter.dumps(post)
+            new_content = _set_frontmatter_fields(content, fields)
             write_file_atomic(file_path, new_content, create_dirs=False)
 
             results.append({"path": file_path, "updated": True})
         except FileNotFoundError:
             results.append({"path": file_path, "updated": False, "error": "File not found"})
+        except YAMLError as e:
+            # Same rule as the vault_write merge: refuse rather than guess what the
+            # block was meant to hold and lose it.
+            results.append({"path": file_path, "updated": False, "error": f"Malformed YAML frontmatter ({e})"})
         except ValueError as e:
             results.append({"path": file_path, "updated": False, "error": str(e)})
         except Exception as e:
