@@ -1,9 +1,12 @@
 """Core filesystem operations for the Obsidian vault."""
 
+import ctypes
+import errno
 import fnmatch
 import os
 import shutil
 import stat
+import sys
 import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
@@ -189,9 +192,9 @@ def write_bytes_atomic(
     directory then puts it in place, so readers never see a partial write.
     Returns (is_new_file, bytes_written).
 
-    With overwrite=False the placement is a true no-clobber: it uses os.link, which fails
-    atomically if the target already exists, closing the check-then-write race that a plain
-    exists()-then-os.replace would leave open. With overwrite=True it os.replace()s.
+    With overwrite=False the placement is a true no-clobber (see _create_noclobber): it
+    fails atomically if the target already exists, closing the check-then-write race that a
+    plain exists()-then-os.replace would leave open. With overwrite=True it os.replace()s.
     """
     if len(content) > config.MAX_BINARY_SIZE:
         raise ValueError(
@@ -221,6 +224,80 @@ def write_file_from_path_atomic(
     return is_new, size
 
 
+def _renameat2_noreplace():
+    """libc renameat2 where available (Linux, glibc 2.28+), else None."""
+    if not sys.platform.startswith("linux"):
+        return None
+    try:
+        fn = ctypes.CDLL(None, use_errno=True).renameat2
+    except (OSError, AttributeError):
+        return None
+    fn.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+    fn.restype = ctypes.c_int
+    return fn
+
+
+_RENAMEAT2 = _renameat2_noreplace()
+_AT_FDCWD = -100
+_RENAME_NOREPLACE = 1
+
+
+def _rename_noreplace(src: str, dst: Path) -> bool:
+    """Rename src to dst only if dst does not exist, atomically; False where it can't here.
+
+    Raises FileExistsError when dst exists. Any other failure (an old kernel, a filesystem
+    without RENAME_NOREPLACE, a seccomp profile refusing the syscall) returns False so
+    the caller falls back to os.link.
+    """
+    if _RENAMEAT2 is None:
+        return False
+    if _RENAMEAT2(_AT_FDCWD, os.fsencode(src), _AT_FDCWD, os.fsencode(dst), _RENAME_NOREPLACE) == 0:
+        return True
+    err = ctypes.get_errno()
+    if err == errno.EEXIST:
+        raise FileExistsError(err, os.strerror(err), str(dst))
+    return False
+
+
+def _create_noclobber(tmp_path: str, path: Path) -> None:
+    """Put tmp_path at path only if path does not exist; FileExistsError if it does.
+
+    In order of preference:
+
+    1. renameat2(RENAME_NOREPLACE): atomic, and the new file never has a second link, so
+       the read paths' hardlink refusal can't catch it mid-placement.
+    2. os.link, then the caller drops the temp name. Briefly two links.
+    3. Where the filesystem has no hardlinks (SMB, exFAT, some FUSE mounts): claim the name
+       with O_EXCL, then os.replace the content over that empty placeholder. A reader can
+       briefly see an empty file; if the replace fails, the placeholder is removed, so a
+       failed create never leaves an empty note behind.
+    """
+    if _rename_noreplace(tmp_path, path):
+        return
+    try:
+        os.link(tmp_path, path)
+        return
+    except FileExistsError:
+        raise
+    except OSError:
+        pass  # any other refusal means no usable hardlinks here, not that path exists
+    fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    try:
+        placeholder = os.fstat(fd)
+    finally:
+        os.close(fd)
+    try:
+        os.replace(tmp_path, path)
+    except BaseException:
+        try:
+            now = path.stat()
+            if (now.st_dev, now.st_ino) == (placeholder.st_dev, placeholder.st_ino):
+                os.unlink(path)
+        except OSError:
+            pass
+        raise
+
+
 def _place_atomic(relative_path: str, fill, create_dirs: bool, overwrite: bool) -> bool:
     """Fill a temp file next to the target, then replace or no-clobber link it into place."""
     path = resolve_vault_path(relative_path)
@@ -238,12 +315,12 @@ def _place_atomic(relative_path: str, fill, create_dirs: bool, overwrite: bool) 
         if overwrite:
             os.replace(tmp_path, path)
         else:
-            # Atomic create: os.link fails if the target exists (no clobber, no race).
             try:
-                os.link(tmp_path, path)
+                _create_noclobber(tmp_path, path)
             except FileExistsError:
                 raise FileExistsError(f"File already exists: {relative_path}")
             finally:
+                # Gone already when renamed into place; left behind by os.link.
                 try:
                     os.unlink(tmp_path)
                 except OSError:
